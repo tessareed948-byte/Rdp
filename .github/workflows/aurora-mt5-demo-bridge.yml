@@ -168,55 +168,20 @@ jobs:
             deriv-mt5-portable-v3-
             deriv-mt5-portable-v2-
 
-      - name: Restore cached Headway / Universal MT5 terminal
-        id: mt5-headway-cache
-        uses: actions/cache@v4
-        with:
-          path: C:\MT5_HEADWAY
-          key: headway-mt5-portable-v1-${{ runner.os }}
-          restore-keys: |
-            headway-mt5-portable-v1-
-
-      - name: Verify or install Broker MT5 terminal (/portable) with multi-mirror retry
+      - name: Verify or install Deriv MT5 terminal (/portable) with multi-mirror retry
         shell: pwsh
-        env:
-          MT5_SERVER: ${{ secrets.MT5_SERVER }}
-          DISPATCH_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
         run: |
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          $brokerProfile = "DERIV"
-          $effectiveServer = if ($env:MT5_SERVER) { ($env:MT5_SERVER).Trim() } else { "" }
-          try {
-            if ($env:DISPATCH_PAYLOAD_JSON) {
-              $outer = $env:DISPATCH_PAYLOAD_JSON | ConvertFrom-Json
-              $inner = if ($outer.payload_json) { $outer.payload_json | ConvertFrom-Json } else { $outer }
-              if ($inner.broker_profile) { $brokerProfile = ([string]$inner.broker_profile).ToUpper().Trim() }
-              $srvOvr = [string]$inner.mt5_server_override
-              if ($srvOvr -match '^[A-Za-z0-9._\-\s]{3,64}$') { $effectiveServer = $srvOvr.Trim() }
-            }
-          } catch {}
-          $isHeadway = ($brokerProfile -eq "HEADWAY") -or ($effectiveServer -match "Headway|trade-hw")
-          $targetDir = if ($isHeadway) { "C:\MT5_HEADWAY" } else { "C:\MT5" }
-          $termExe = "$targetDir\terminal64.exe"
-          "MT5_TERMINAL_PATH=$termExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "AURORA_BROKER_PROFILE=$(if ($isHeadway) { 'HEADWAY' } else { $brokerProfile })" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          if (Test-Path $termExe) {
-            Write-Host "MT5 terminal64.exe verified in $targetDir (cache hit)."
+          if (Test-Path "C:\MT5\terminal64.exe") {
+            Write-Host "MT5 terminal64.exe verified in C:\MT5 (cache hit)."
             exit 0
           }
-          $installer = if ($isHeadway) { "C:\mt5setup_headway.exe" } else { "C:\deriv5setup.exe" }
-          $mirrors = if ($isHeadway) {
-            @(
-              "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe",
-              "https://download.terminal.free/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
-            )
-          } else {
-            @(
-              "https://download.mql5.com/cdn/web/deriv.com.limited/mt5/deriv5setup.exe",
-              "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe",
-              "https://download.terminal.free/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
-            )
-          }
+          $installer = "C:\deriv5setup.exe"
+          $mirrors = @(
+            "https://download.mql5.com/cdn/web/deriv.com.limited/mt5/deriv5setup.exe",
+            "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe",
+            "https://download.terminal.free/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
+          )
           $downloaded = $false
           foreach ($url in $mirrors) {
             Write-Host "Attempting MT5 installer download from $url ..."
@@ -241,11 +206,11 @@ jobs:
             Write-Error "All MT5 installer mirrors failed to respond. Retry shortly or verify GitHub runner outbound network."
             exit 1
           }
-          $proc = Start-Process -FilePath $installer -ArgumentList '/auto', "/path:$targetDir" -PassThru
+          $proc = Start-Process -FilePath $installer -ArgumentList '/auto', '/path:"C:\MT5"' -PassThru
           for ($w = 0; $w -lt 150; $w++) {
             Start-Sleep -Seconds 1
             if ($proc.HasExited) { break }
-            if ((Test-Path $termExe) -and ((Get-Item $termExe).Length -gt 5000000)) {
+            if ((Test-Path "C:\MT5\terminal64.exe") -and ((Get-Item "C:\MT5\terminal64.exe").Length -gt 5000000)) {
               Start-Sleep -Seconds 5
               break
             }
@@ -254,13 +219,13 @@ jobs:
             Write-Warning "Installer still running after terminal64.exe appeared; stopping installer process cleanly."
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           }
-          if (-not (Test-Path $termExe)) {
-            Write-Error "MT5 terminal64.exe not found in $targetDir after install"
+          if (-not (Test-Path "C:\MT5\terminal64.exe")) {
+            Write-Error "Deriv MT5 terminal64.exe not found after install"
             exit 1
           }
           Stop-Process -Name terminal64 -Force -ErrorAction SilentlyContinue
 
-      - name: Launch MT5 terminal & fast-poll broker sync
+      - name: Launch Deriv MT5 Demo terminal & fast-poll broker sync
         shell: pwsh
         env:
           MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
@@ -273,9 +238,6 @@ jobs:
             exit 1
           }
           $effectiveLogin = ($env:MT5_LOGIN).Trim()
-          $effectiveServer = ($env:MT5_SERVER).Trim()
-          $termExe = if ($env:MT5_TERMINAL_PATH) { $env:MT5_TERMINAL_PATH } else { "C:\MT5\terminal64.exe" }
-          $termDir = Split-Path -Path $termExe -Parent
           try {
             if ($env:DISPATCH_PAYLOAD_JSON) {
               $outer = $env:DISPATCH_PAYLOAD_JSON | ConvertFrom-Json
@@ -283,12 +245,7 @@ jobs:
               $ovr = [string]$inner.mt5_login_override
               if ($ovr -match '^\d{4,16}$') {
                 $effectiveLogin = $ovr
-                Write-Host "Using configured MT5 login override: $effectiveLogin."
-              }
-              $srvOvr = [string]$inner.mt5_server_override
-              if ($srvOvr -match '^[A-Za-z0-9._\-\s]{3,64}$') {
-                $effectiveServer = $srvOvr.Trim()
-                Write-Host "Using configured MT5 server override: $effectiveServer."
+                Write-Host "Using configured MT5 Demo login override: $effectiveLogin (same password & server)."
               }
             }
           } catch {}
@@ -296,7 +253,7 @@ jobs:
             "[Common]",
             "Login=$effectiveLogin",
             "Password=$($env:MT5_PASSWORD)",
-            "Server=$effectiveServer",
+            "Server=$($env:MT5_SERVER)",
             "KeepPrivate=1",
             "NewsEnable=0",
             "[Experts]",
@@ -305,15 +262,15 @@ jobs:
             "AllowDllImport=0"
           )
           Set-Content -Path "C:\mt5_login.ini" -Value ($iniLines -join "`r`n") -Encoding ASCII
-          Start-Process -FilePath $termExe -ArgumentList "/portable", "/config:C:\mt5_login.ini"
+          Start-Process -FilePath "C:\MT5\terminal64.exe" -ArgumentList "/portable", "/config:C:\mt5_login.ini"
           $synced = $false
           for ($i = 0; $i -lt 45; $i++) {
             Start-Sleep -Seconds 1
-            $log = Get-ChildItem "$termDir\logs\2*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $log = Get-ChildItem "C:\MT5\logs\2*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if ($log) {
               $txt = Get-Content $log.FullName -Raw -ErrorAction SilentlyContinue
               if ($txt -match "terminal synchronized with") {
-                Write-Host "MT5 synchronized ($effectiveServer) in $($i + 1)s."
+                Write-Host "Deriv MT5 synchronized in $($i + 1)s."
                 $synced = $true
                 break
               }
