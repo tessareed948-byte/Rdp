@@ -231,14 +231,27 @@ jobs:
           MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
           MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
           MT5_SERVER: ${{ secrets.MT5_SERVER }}
+          DISPATCH_PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
         run: |
           if (-not $env:MT5_LOGIN -or -not $env:MT5_PASSWORD -or -not $env:MT5_SERVER) {
             Write-Error "Missing MT5_LOGIN, MT5_PASSWORD, or MT5_SERVER secrets."
             exit 1
           }
+          $effectiveLogin = ($env:MT5_LOGIN).Trim()
+          try {
+            if ($env:DISPATCH_PAYLOAD_JSON) {
+              $outer = $env:DISPATCH_PAYLOAD_JSON | ConvertFrom-Json
+              $inner = if ($outer.payload_json) { $outer.payload_json | ConvertFrom-Json } else { $outer }
+              $ovr = [string]$inner.mt5_login_override
+              if ($ovr -match '^\d{4,16}$') {
+                $effectiveLogin = $ovr
+                Write-Host "Using configured MT5 Demo login override: $effectiveLogin (same password & server)."
+              }
+            }
+          } catch {}
           $iniLines = @(
             "[Common]",
-            "Login=$($env:MT5_LOGIN)",
+            "Login=$effectiveLogin",
             "Password=$($env:MT5_PASSWORD)",
             "Server=$($env:MT5_SERVER)",
             "KeepPrivate=1",
