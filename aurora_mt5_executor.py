@@ -153,22 +153,37 @@ def compute_verified_mt5_lots(symbol: str, direction: str, entry: float, sl: flo
     raw_lots = risk_usd / loss_per_lot
     step = float(sym.volume_step or 0.01)
     vol_min = float(sym.volume_min or 0.01)
-    vol_max = min(float(sym.volume_max or max_lots), float(max_lots))
-    # Margin safety check: ensure required margin never exceeds 85% of free margin (prevents retcode 10019 NO_MONEY)
+    contract_size = float(getattr(sym, "trade_contract_size", 0.0) or 0.0)
+    is_crypto_lot_unit = any(
+        norm_symbol(symbol).startswith(p)
+        for p in ("BTC", "ETH", "SOL", "XRP", "LTC", "BNB", "ADA", "LINK", "AVAX", "BCH", "DOT")
+    ) or (0 < contract_size <= 10.0 and entry < 5000.0)
+    broker_vol_max = float(sym.volume_max or max_lots)
+    # Forex lot caps (e.g. 10-15 standard lots = $1M-$1.5M notional) must NOT cripple 1-coin-per-lot cryptos like SOL ($70) or XRP ($2).
+    # For crypto symbols, allow up to broker's true sym.volume_max while strictly enforcing risk_usd & margin safety!
+    vol_max = broker_vol_max if is_crypto_lot_unit else min(broker_vol_max, float(max_lots))
+    # Margin safety check: ensure required margin never exceeds 60% of free margin (prevents retcode 10019 NO_MONEY & over-leverage)
     try:
         margin_per_lot = mt5.order_calc_margin(order_type, symbol, 1.0, float(entry))
         free_margin = float(getattr(acc, "margin_free", 0.0) or 0.0)
         if margin_per_lot is not None and float(margin_per_lot) > 0 and free_margin > 0:
-            max_margin_lots = (free_margin * 0.85) / float(margin_per_lot)
+            max_margin_lots = (free_margin * 0.60) / float(margin_per_lot)
             if max_margin_lots < raw_lots:
-                print(f"[MT5_LOTS] Capping {symbol} lots from {raw_lots:.2f} -> {max_margin_lots:.2f} to fit 85% free margin (${free_margin:.2f})")
+                print(f"[MT5_LOTS] Capping {symbol} lots from {raw_lots:.2f} -> {max_margin_lots:.2f} to fit 60% free margin (${free_margin:.2f})")
                 raw_lots = max_margin_lots
     except Exception:
         pass
     bounded = min(raw_lots, vol_max)
     stepped = math.floor(bounded / step) * step
     verified = round(max(vol_min, min(vol_max, stepped)), 2)
-    return verified, round(live_balance, 2), risk_usd
+    actual_risk_usd = round(verified * loss_per_lot, 2)
+    # Hard safety sanity check: never exceed 1.15x planned risk_usd if broker step allows smaller size
+    if actual_risk_usd > risk_usd * 1.15 and verified > vol_min:
+        safe_lots = math.floor(((risk_usd / loss_per_lot) / step)) * step
+        verified = round(max(vol_min, min(vol_max, safe_lots)), 2)
+        actual_risk_usd = round(verified * loss_per_lot, 2)
+    print(f"[MT5_LOTS] {symbol} contract={contract_size} loss/lot=${loss_per_lot:.2f} raw={raw_lots:.2f} vol_max={vol_max:.2f} -> verified={verified:.2f} lots (risk=${actual_risk_usd:.2f} / target=${risk_usd:.2f})")
+    return verified, round(live_balance, 2), actual_risk_usd
 
 
 def collect_tradable_deriv_symbols() -> list:
@@ -471,15 +486,21 @@ def resolve_position_strategy_rules(pos, payload: dict) -> dict:
 
 def auto_protect_open_positions_on_mt5(payload: dict) -> list:
     """
-    MT5-native strategy-driven profit-protection & anti-reversal manager:
-    Dynamically reads each position's database strategy SL/TP management rules from the bridge payload
-    (breakevenTriggerR, partialCloseTriggerR, partialClosePercent, lockProfitTriggerR, lockProfitFloorR,
-    trailingMode, trailingAtrMultiplier, maxHoldHours, deadChopCloseHours, targetRiskReward)
-    so every open position strictly obeys its own strategy configuration.
+    MT5-native REASON-DRIVEN SL Protection Engine (NO_LOT_REDUCTION_FULL_LOT_PROTECT + REASON_DRIVEN_SL_PROTECTION_ONLY):
+    - NEVER reduces lot size (zero partial closes — 100% full lot stays open to capture full TP).
+    - NEVER randomly drags SL to entry just because price ticked slightly into profit (+0.3R..+1.1R) or time passed!
+    - ONLY modifies SL when a verified, concrete market reason triggers on live MT5 M15 candles:
+      1. HIGH_IMPACT_NEWS_SHIELD: Imminent Red-Folder macro release (within 30m) on this symbol while in profit (>= +0.35R).
+      2. HIGH_MASS_IMPULSE_SHOCK: Abnormal >= 2.2x ATR opposing shock candle against our trade while in profit (>= +0.40R).
+      3. ADVERSE_BOS_DIRECTION_CHANGE: Confirmed opposing M15 candle close breaking 5-bar structural swing + EMA9/21 flip (>= +0.50R).
+      4. CONFIRMED_FAVORABLE_BOS_LOCK: Deep progress (>= +1.50R AND >= 62% to TP) WITH a confirmed M15 BOS in our favor,
+         trailing SL structurally behind the new 5-bar swing.
     Strictly monotonic: never widens SL backwards.
     """
     protected = []
-    now_epoch = time.time()
+    imminent_news_syms = {
+        norm_symbol(s) for s in (payload.get("imminent_high_impact_news_symbols") or []) if str(s or "").strip()
+    }
     for pos in (mt5.positions_get() or []):
         sym_info = mt5.symbol_info(pos.symbol)
         tick = mt5.symbol_info_tick(pos.symbol)
@@ -496,103 +517,112 @@ def auto_protect_open_positions_on_mt5(payload: dict) -> list:
         stops_buf = max(int(getattr(sym_info, "trade_stops_level", 0) or 0), 5) * float(sym_info.point or 0.0001)
         favorable = (spot - entry_p) if is_buy else (entry_p - spot)
         reward_dist = abs(cur_tp - entry_p)
-        if reward_dist <= 0:
+        if reward_dist <= 0 or favorable <= 0:
             continue
 
-        # Dynamically read this position's strategy config rules fetched from Supabase DB
         strat_rules = resolve_position_strategy_rules(pos, payload)
         strat_target_rr = max(1.0, float(strat_rules.get("target_rr") or payload.get("strategy_target_rr") or payload.get("risk_reward") or 2.0))
-        be_trigger_r = max(0.4, float(strat_rules.get("breakevenTriggerR") or min(strat_target_rr * 0.5, 1.0)))
-        be_lock_r = max(0.05, float(strat_rules.get("breakevenLockR") or 0.12))
-        partial_trigger_r = max(0.4, float(strat_rules.get("partialCloseTriggerR") or be_trigger_r))
-        partial_pct = max(0.0, min(80.0, float(strat_rules.get("partialClosePercent") if strat_rules.get("partialClosePercent") is not None else 50.0)))
-        lock_trigger_r = max(be_trigger_r + 0.25, float(strat_rules.get("lockProfitTriggerR") or min(strat_target_rr * 0.78, strat_target_rr - 0.25)))
-        lock_floor_r = max(0.20, float(strat_rules.get("lockProfitFloorR") or lock_trigger_r * 0.55))
-        trailing_mode = str(strat_rules.get("trailingMode") or "EMA50_ATR_TRAIL").upper()
-        trailing_atr_mult = max(0.10, float(strat_rules.get("trailingAtrMultiplier") or 0.20))
-        max_hold_hours = max(1.0, float(strat_rules.get("maxHoldHours") or 5.5))
-        dead_chop_hours = max(max_hold_hours + 0.5, float(strat_rules.get("deadChopCloseHours") or (max_hold_hours + 1.0)))
-
         progress_pct = (favorable / reward_dist) * 100.0
-        # Estimate initial risk distance from SL if SL is still on loss side, else reward / strategy target R:R
         sl_is_in_loss = (cur_sl <= 0) or (is_buy and cur_sl < entry_p) or ((not is_buy) and cur_sl > entry_p)
         risk_dist = abs(entry_p - cur_sl) if (cur_sl > 0 and sl_is_in_loss) else (reward_dist / strat_target_rr)
         if risk_dist <= 0:
             continue
         cur_r = favorable / risk_dist
-        pos_open_ts = int(getattr(pos, "time", 0) or 0)
-        age_hours = max(0.0, (now_epoch - pos_open_ts) / 3600.0) if pos_open_ts > 0 else 0.0
 
-        # Strategy-style Time-Decay Anti-Reversal (respects scalper vs day_trader vs swing_trader DB trading_style)
-        if age_hours >= max_hold_hours and cur_r >= 0.35:
-            close_res = close_position_obj(pos, f"TIME_DECAY_BANK_{age_hours:.1f}H")
-            rc = int(getattr(close_res, "retcode", -1)) if close_res else -1
-            if rc in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
-                msg = f"Time-decay profit bank #{pos.ticket} {pos.symbol} after {age_hours:.1f}h (max={max_hold_hours:.1f}h) at +{cur_r:.2f}R"
-                print(f"[MT5_PROTECT] {msg}")
-                protected.append(msg)
-                continue
-        if age_hours >= dead_chop_hours and -0.35 <= cur_r <= 0.35:
-            close_res = close_position_obj(pos, f"TIME_DECAY_FLAT_{age_hours:.1f}H")
-            rc = int(getattr(close_res, "retcode", -1)) if close_res else -1
-            if rc in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
-                msg = f"Time-decay dead-chop close #{pos.ticket} {pos.symbol} after {age_hours:.1f}h (limit={dead_chop_hours:.1f}h) at {cur_r:+.2f}R"
-                print(f"[MT5_PROTECT] {msg}")
-                protected.append(msg)
-                continue
+        # Read real MT5 M15 candles to verify structural BOS / direction change / high-mass impulse shock
+        rates = None
+        try:
+            rates = mt5.copy_rates_from_pos(pos.symbol, mt5.TIMEFRAME_M15, 1, 25)
+        except Exception:
+            rates = None
 
-        if favorable <= 0:
-            continue
-
-        # NO_LOT_REDUCTION_FULL_LOT_PROTECT:
-        # Never cut or reduce winning lot size via partial closes — keep 100% full lot open to capture full TP!
-        # Only secure downside by moving SL into Break-Even+ -> Profit Lock -> Structural/ATR Trailing Stop.
+        atr14 = 0.0
+        ema9 = spot
+        ema21 = spot
+        latest_bar = None
+        prev_bar = None
+        if rates is not None and len(rates) >= 12:
+            latest_bar = rates[-1]
+            prev_bar = rates[-2]
+            trs = []
+            for ri in range(max(1, len(rates) - 14), len(rates)):
+                rh = float(rates[ri]["high"])
+                rl = float(rates[ri]["low"])
+                rpc = float(rates[ri - 1]["close"])
+                trs.append(max(rh - rl, abs(rh - rpc), abs(rl - rpc)))
+            atr14 = sum(trs) / max(1, len(trs))
+            closes = [float(r["close"]) for r in rates]
+            ema9 = closes[0]
+            ema21 = closes[0]
+            for cv in closes[1:]:
+                ema9 = cv * (2.0 / 10.0) + ema9 * (1.0 - 2.0 / 10.0)
+                ema21 = cv * (2.0 / 22.0) + ema21 * (1.0 - 2.0 / 22.0)
 
         desired_sl = None
         stage_lbl = None
-        if cur_r >= lock_trigger_r or progress_pct >= 75.0:
-            lock_dist = max(risk_dist * lock_floor_r, favorable * 0.60)
-            desired_sl = entry_p + lock_dist if is_buy else entry_p - lock_dist
-            stage_lbl = f"LOCK_+{lock_floor_r:.2f}R"
-        elif age_hours >= max(2.0, max_hold_hours * 0.72) and cur_r >= 0.30:
-            lock_dist = max(risk_dist * 0.18, favorable * 0.70)
-            desired_sl = entry_p + lock_dist if is_buy else entry_p - lock_dist
-            stage_lbl = "TIME_LOCK_70PCT"
-        elif sl_is_in_loss and (cur_r >= be_trigger_r or progress_pct >= 46.0):
-            desired_sl = entry_p + risk_dist * be_lock_r if is_buy else entry_p - risk_dist * be_lock_r
-            stage_lbl = f"BE_PLUS_{be_lock_r:.2f}R"
+        pos_norm_sym = norm_symbol(pos.symbol)
 
-        # Strategy-driven Runner Trail: obeys trailingMode (ATR_TRAIL vs EMA50_ATR_TRAIL vs STRUCTURAL_LOCK)
-        if ((not sl_is_in_loss) or (desired_sl is not None)) and trailing_mode in ("EMA50_ATR_TRAIL", "ATR_TRAIL"):
-            try:
-                rates = mt5.copy_rates_from_pos(pos.symbol, mt5.TIMEFRAME_M5, 1, 80)
-                if rates is not None and len(rates) >= 55:
-                    closes = [float(r["close"]) for r in rates]
-                    k_ema = 2.0 / 51.0
-                    ema50 = closes[0]
-                    for cv in closes[1:]:
-                        ema50 = cv * k_ema + ema50 * (1.0 - k_ema)
-                    trs = []
-                    for ri in range(max(1, len(rates) - 14), len(rates)):
-                        rh = float(rates[ri]["high"])
-                        rl = float(rates[ri]["low"])
-                        rpc = float(rates[ri - 1]["close"])
-                        trs.append(max(rh - rl, abs(rh - rpc), abs(rl - rpc)))
-                    atr5 = sum(trs) / max(1, len(trs))
-                    if trailing_mode == "ATR_TRAIL":
-                        trail_lvl = (spot - trailing_atr_mult * atr5) if is_buy else (spot + trailing_atr_mult * atr5)
-                    else:
-                        trail_lvl = (ema50 - trailing_atr_mult * atr5) if is_buy else (ema50 + trailing_atr_mult * atr5)
-                    trail_in_profit = (is_buy and trail_lvl > entry_p) or ((not is_buy) and trail_lvl < entry_p)
-                    if trail_in_profit:
-                        if desired_sl is None or (is_buy and trail_lvl > desired_sl) or ((not is_buy) and trail_lvl < desired_sl):
-                            desired_sl = trail_lvl
-                            stage_lbl = trailing_mode
-            except Exception:
-                pass
+        # 1. HIGH_IMPACT_NEWS_SHIELD (Red-Folder news affecting this pair within 30m)
+        if pos_norm_sym in imminent_news_syms and cur_r >= 0.35:
+            lock_r = max(0.40, cur_r * 0.50) if cur_r >= 1.2 else 0.08
+            desired_sl = entry_p + risk_dist * lock_r if is_buy else entry_p - risk_dist * lock_r
+            stage_lbl = "HIGH_IMPACT_NEWS_SHIELD"
+
+        # 2. HIGH_MASS_IMPULSE_SHOCK (Abnormal >= 2.2x ATR opposing shock bar)
+        if desired_sl is None and latest_bar is not None and atr14 > 0 and cur_r >= 0.40:
+            lo_o = float(latest_bar["open"])
+            lo_c = float(latest_bar["close"])
+            lo_h = float(latest_bar["high"])
+            lo_l = float(latest_bar["low"])
+            lo_rng = max(lo_h - lo_l, 1e-8)
+            lo_body = abs(lo_c - lo_o)
+            opposing = (lo_c < lo_o) if is_buy else (lo_c > lo_o)
+            if opposing and lo_rng >= atr14 * 2.2 and (lo_body / lo_rng) >= 0.55:
+                lock_r = max(0.35, cur_r * 0.45) if cur_r >= 1.2 else 0.08
+                desired_sl = entry_p + risk_dist * lock_r if is_buy else entry_p - risk_dist * lock_r
+                stage_lbl = "HIGH_MASS_IMPULSE_SHOCK"
+
+        # 3. ADVERSE_BOS_DIRECTION_CHANGE (Confirmed opposing 5-bar BOS + EMA9/21 directional flip)
+        if desired_sl is None and rates is not None and len(rates) >= 10 and cur_r >= 0.50:
+            prior5 = rates[-7:-2]
+            prior_low = min(float(r["low"]) for r in prior5)
+            prior_high = max(float(r["high"]) for r in prior5)
+            lo_o = float(latest_bar["open"])
+            lo_c = float(latest_bar["close"])
+            pr_o = float(prev_bar["open"])
+            pr_c = float(prev_bar["close"])
+            two_opp = (lo_c < lo_o and pr_c < pr_o) if is_buy else (lo_c > lo_o and pr_c > pr_o)
+            ema_flip = (ema9 < ema21) if is_buy else (ema9 > ema21)
+            counter_bos = (
+                (lo_c < prior_low and lo_c < lo_o and (ema_flip or two_opp))
+                if is_buy
+                else (lo_c > prior_high and lo_c > lo_o and (ema_flip or two_opp))
+            )
+            if counter_bos:
+                lock_r = max(0.40, cur_r * 0.50) if cur_r >= 1.2 else 0.10
+                desired_sl = entry_p + risk_dist * lock_r if is_buy else entry_p - risk_dist * lock_r
+                stage_lbl = "ADVERSE_BOS_DIRECTION_CHANGE"
+
+        # 4. CONFIRMED_FAVORABLE_BOS_LOCK (Deep >= +1.50R AND >= 62% to TP + confirmed M15 BOS in our favor)
+        if desired_sl is None and rates is not None and len(rates) >= 10 and cur_r >= 1.50 and progress_pct >= 62.0:
+            prior8 = rates[-10:-2]
+            prior_hi8 = max(float(r["high"]) for r in prior8)
+            prior_lo8 = min(float(r["low"]) for r in prior8)
+            lo_c = float(latest_bar["close"])
+            fav_bos = (max(lo_c, spot) > prior_hi8) if is_buy else (min(lo_c, spot) < prior_lo8)
+            if fav_bos:
+                recent5 = rates[-6:-1]
+                sw_low = min(float(r["low"]) for r in recent5)
+                sw_high = max(float(r["high"]) for r in recent5)
+                min_lock_r = 1.8 if cur_r >= 3.0 else (1.1 if cur_r >= 2.2 else 0.50)
+                floor_sl = entry_p + risk_dist * min_lock_r if is_buy else entry_p - risk_dist * min_lock_r
+                if is_buy:
+                    desired_sl = min(spot - risk_dist * 0.45, max(floor_sl, sw_low - atr14 * 0.25))
+                else:
+                    desired_sl = max(spot + risk_dist * 0.45, min(floor_sl, sw_high + atr14 * 0.25))
+                stage_lbl = "CONFIRMED_FAVORABLE_BOS_LOCK"
 
         if desired_sl is not None:
-            # Ensure valid stops distance from current market spot
             if is_buy and desired_sl >= spot - stops_buf:
                 desired_sl = spot - stops_buf * 1.5
             elif (not is_buy) and desired_sl <= spot + stops_buf:
@@ -605,7 +635,7 @@ def auto_protect_open_positions_on_mt5(payload: dict) -> list:
                 res = modify_position_sltp_obj(pos, new_sl=desired_sl)
                 rc = int(getattr(res, "retcode", -1)) if res else -1
                 if rc in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
-                    msg = f"Auto-protected #{pos.ticket} {pos.symbol} [{stage_lbl}] SL {cur_sl} -> {desired_sl} (age={age_hours:.1f}h, prog={progress_pct:.0f}%, +{cur_r:.2f}R)"
+                    msg = f"Reason-driven protect #{pos.ticket} {pos.symbol} [{stage_lbl}] SL {cur_sl} -> {desired_sl} (prog={progress_pct:.0f}%, +{cur_r:.2f}R, 100% lot kept)"
                     print(f"[MT5_PROTECT] {msg}")
                     protected.append(msg)
     return protected
@@ -634,7 +664,12 @@ def main() -> int:
     callback_token = re.sub(r"[\r\n\0]+", "", str(os.environ.get("BRIDGE_CALLBACK_TOKEN") or "")).strip()
     dry_run = bool(payload.get("dry_run", False)) or str(os.environ.get("MANUAL_DRY_RUN", "")).lower() == "true"
 
-    login = int(os.environ.get("MT5_LOGIN", "0") or 0)
+    raw_login_ovr = str(payload.get("mt5_login_override") or "").strip()
+    if re.fullmatch(r"\d{4,16}", raw_login_ovr):
+        login = int(raw_login_ovr)
+        print(f"[MT5_AUTH] Using configured MT5 Demo login override: {login} (same password & server)")
+    else:
+        login = int(os.environ.get("MT5_LOGIN", "0") or 0)
     password = os.environ.get("MT5_PASSWORD", "")
     server = os.environ.get("MT5_SERVER", "")
     term_path = os.environ.get("MT5_TERMINAL_PATH", r"C:\MT5\terminal64.exe")
@@ -1033,21 +1068,50 @@ def main() -> int:
                     "recent_deals": deals,
                 })
                 return 0
-            # 3) If price is already at/better than limit entry OR within broker stops_level / 15% risk tolerance, fill MARKET immediately so we don't miss sniper entries or hit retcode 10015
+            # 3) ONLY convert LIMIT to MARKET if live spot is AT/BETTER than planned limit OR inside broker min_clearance (<= 4% of risk) — NEVER chase a worse entry by 15% of SL!
             at_or_better_limit = (is_buy and spot_price <= exec_price) or ((not is_buy) and spot_price >= exec_price)
-            too_close_for_pending = abs(spot_price - exec_price) <= max(min_clearance * 1.2, risk_dist * 0.15)
-            if at_or_better_limit or too_close_for_pending:
-                print(f"[MT5_EXEC] Converting {order_type_str} ({exec_price}) to MARKET at live spot {spot_price} (better/near fill)")
+            broker_stop_too_close = abs(spot_price - exec_price) <= min(min_clearance * 1.15, risk_dist * 0.04)
+            if at_or_better_limit or broker_stop_too_close:
+                print(f"[MT5_EXEC] Converting {order_type_str} ({exec_price}) to MARKET at live spot {spot_price} (at/better fill)")
                 is_limit = False
                 order_type_str = "MARKET_BUY" if is_buy else "MARKET_SELL"
                 exec_price = round(spot_price, digits)
 
-        # Validate SL/TP strict side & broker stops_level clearance relative to final exec_price,
-        # honoring strategy database target R:R and minimum R:R compliance (zero hardcoded multipliers!)
+        # Validate SL/TP strict side, anti-chasing slippage guard, and cross-feed basis anchoring (e.g. Deriv ETHUSD.0 vs Binance spot offset)
         strategy_min_rr = float(payload.get("strategy_min_rr") or 0.0)
         strategy_target_rr = float(payload.get("strategy_target_rr") or payload.get("risk_reward") or strategy_min_rr or 1.2)
         req_sl_span = abs(entry_req - sl_req) if (entry_req > 0 and sl_req > 0) else 0.0
         req_tp_span = abs(tp_req - entry_req) if (entry_req > 0 and tp_req > 0) else 0.0
+
+        # Anti-chasing slippage guard on MARKET fills: refuse entry if price already ran > 30% of SL distance WORSE than planned entry
+        if (not is_limit) and entry_req > 0 and req_sl_span > 0:
+            adverse_chase = (exec_price - entry_req) if is_buy else (entry_req - exec_price)
+            if adverse_chase > req_sl_span * 0.30 and (not is_crypto_sym or adverse_chase > req_sl_span * 0.45):
+                snap, open_pos, pending_ord, deals = collect_account_telemetry()
+                post_callback(callback_url, callback_token, {
+                    "idempotency_key": idempotency_key,
+                    "status": "SKIPPED_DUPLICATE",
+                    "dry_run": False,
+                    "symbol": requested_sym,
+                    "broker_symbol": broker_sym,
+                    "account_mode": "DEMO",
+                    "broker_message": f"SLIPPAGE_ENTRY_GUARD_BLOCK: Live spot ({exec_price}) chased {int((adverse_chase / req_sl_span) * 100)}% of SL past planned entry ({entry_req}) — refusing poor chasing entry.",
+                    "account_snapshot": snap,
+                    "open_positions": open_pos,
+                    "pending_orders": pending_ord,
+                    "recent_deals": deals,
+                })
+                return 0
+
+        # Cross-feed basis anchoring: if Deriv broker quote differs from external feed so SL span shrank below 75% of planned strategy SL (e.g. ETHUSD $5.55 offset),
+        # preserve the strategy's exact planned SL & TP spans relative to live exec_price instead of opening with a choked razor-thin SL!
+        if (not is_limit) and req_sl_span > 0 and req_tp_span > 0:
+            current_sl_dist = (exec_price - sl_price) if is_buy else (sl_price - exec_price)
+            if current_sl_dist < req_sl_span * 0.75:
+                print(f"[MT5_ANCHOR] Cross-feed offset on {broker_sym} shrank SL to {current_sl_dist:.5f} (<75% of planned {req_sl_span:.5f}) — re-anchoring strategy SL/TP spans to exec_price {exec_price}.")
+                sl_price = round(exec_price - req_sl_span if is_buy else exec_price + req_sl_span, digits)
+                tp_price = round(exec_price + req_tp_span if is_buy else exec_price - req_tp_span, digits)
+
         if is_buy:
             if sl_price >= exec_price - min_clearance:
                 sl_price = round(exec_price - max(req_sl_span, min_clearance * 1.5), digits)
