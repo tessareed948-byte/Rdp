@@ -53,6 +53,14 @@ SYMBOL_ALIASES = {
     "BTCUSD": ["BTCUSD.0", "BTCUSD", "BTC/USD", "BITCOIN", "BTCUSDm"],
     "ETHUSD": ["ETHUSD.0", "ETHUSD", "ETH/USD", "ETHEREUM", "ETHUSDm"],
     "SOLUSD": ["SOLUSD.0", "SOLUSD", "SOL/USD", "SOLANA", "SOLUSDm"],
+    "XRPUSD": ["XRPUSD.0", "XRPUSD", "XRP/USD", "RIPPLE", "XRPUSDm"],
+    "LTCUSD": ["LTCUSD.0", "LTCUSD", "LTC/USD", "LITECOIN", "LTCUSDm"],
+    "BNBUSD": ["BNBUSD.0", "BNBUSD", "BNB/USD", "BNBUSDm"],
+    "ADAUSD": ["ADAUSD.0", "ADAUSD", "ADA/USD", "CARDANO", "ADAUSDm"],
+    "LINKUSD": ["LINKUSD.0", "LINKUSD", "LINK/USD", "CHAINLINK", "LINKUSDm"],
+    "AVAXUSD": ["AVAXUSD.0", "AVAXUSD", "AVAX/USD", "AVAXUSDm"],
+    "BCHUSD": ["BCHUSD.0", "BCHUSD", "BCH/USD", "BCHUSDm"],
+    "DOTUSD": ["DOTUSD.0", "DOTUSD", "DOT/USD", "POLKADOT", "DOTUSDm"],
     "NAS100": ["NAS100", "USTEC", "US100", "NASDAQ100", "US_100"],
     "US30": ["US30", "WALLSTREET30", "DJI30", "US_30"],
     "SPX500": ["SPX500", "US500", "SP500", "US_500"],
@@ -164,9 +172,10 @@ def compute_verified_mt5_lots(symbol: str, direction: str, entry: float, sl: flo
 
 
 def collect_tradable_deriv_symbols() -> list:
-    """Discovers verified tradable FX, Metals & Crypto symbols on Deriv MT5 after subscribing Market Watch feeds."""
+    """Discovers verified tradable FX, Metals & Quality 24/7 Crypto symbols on Deriv MT5 after subscribing Market Watch feeds."""
     known_candidates = [
-        "XAUUSD", "XAGUSD", "BTCUSD", "ETHUSD", "SOLUSD",
+        "XAUUSD", "XAGUSD",
+        "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD", "BNBUSD", "ADAUSD", "LINKUSD", "AVAXUSD", "BCHUSD", "DOTUSD",
         "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD", "NZDUSD",
         "GBPJPY", "EURJPY", "EURGBP", "AUDJPY", "EURCHF", "EURCAD", "GBPCAD", "AUDCAD",
         "NAS100", "US30", "SPX500",
@@ -535,19 +544,9 @@ def auto_protect_open_positions_on_mt5(payload: dict) -> list:
         if favorable <= 0:
             continue
 
-        # Strategy-driven Partial Bank & Breakeven+ (uses DB partialCloseTriggerR & partialClosePercent)
-        if sl_is_in_loss and partial_pct > 0 and (cur_r >= partial_trigger_r or progress_pct >= 50.0):
-            vol_min = float(sym_info.volume_min or 0.01)
-            vol_step = float(sym_info.volume_step or 0.01)
-            if float(pos.volume) >= vol_min * 2.0:
-                part_vol = round(math.floor((float(pos.volume) * (partial_pct / 100.0)) / vol_step) * vol_step, 4)
-                if part_vol >= vol_min and (float(pos.volume) - part_vol) >= vol_min:
-                    part_res = close_position_obj(pos, "PARTIAL_60_BANK", volume_override=part_vol)
-                    prc = int(getattr(part_res, "retcode", -1)) if part_res else -1
-                    if prc in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
-                        msg = f"Partial-banked {partial_pct:.0f}% ({part_vol} lots) on #{pos.ticket} {pos.symbol} at +{cur_r:.2f}R (strategy trigger={partial_trigger_r:.2f}R)"
-                        print(f"[MT5_PROTECT] {msg}")
-                        protected.append(msg)
+        # NO_LOT_REDUCTION_FULL_LOT_PROTECT:
+        # Never cut or reduce winning lot size via partial closes — keep 100% full lot open to capture full TP!
+        # Only secure downside by moving SL into Break-Even+ -> Profit Lock -> Structural/ATR Trailing Stop.
 
         desired_sl = None
         stage_lbl = None
@@ -943,7 +942,10 @@ def main() -> int:
         # LIVE NEWS SPREAD-SPIKE GUARD: Refuse fill if live broker spread exceeds threshold of SL distance (Crypto=25%, FX/Metals=16%)
         live_spread = abs(float(tick.ask or 0.0) - float(tick.bid or 0.0))
         req_sl_dist = abs((entry_req if entry_req > 0 else float(tick.ask if direction == "BUY" else tick.bid)) - sl_req) if sl_req > 0 else 0.0
-        is_crypto_sym = any(requested_sym.upper().startswith(p) for p in ("BTC", "ETH", "SOL"))
+        is_crypto_sym = any(
+            requested_sym.upper().startswith(p)
+            for p in ("BTC", "ETH", "SOL", "XRP", "LTC", "BNB", "ADA", "LINK", "AVAX", "BCH", "DOT")
+        )
         max_spread_ratio = 0.25 if is_crypto_sym else 0.16
         if req_sl_dist > 0 and live_spread > req_sl_dist * max_spread_ratio:
             snap, open_pos, pending_ord, deals = collect_account_telemetry()
@@ -1116,7 +1118,22 @@ def main() -> int:
             "type_filling": resolve_filling_mode(sym_info),
         }
 
+        # Resilient MT5 order_send with up to 3 automatic tick-refresh retries on retcode 10021 (No prices) / 10004 (Requote) / 10018 (Transient)
         result = mt5.order_send(request)
+        for retry_idx in range(3):
+            rc_now = int(getattr(result, "retcode", -1)) if result else -1
+            if rc_now in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
+                break
+            if rc_now not in (10021, 10004, 10018, -1):
+                break
+            print(f"[MT5_RETRY] Transient retcode={rc_now} on {broker_sym} — refreshing Market Watch tick (attempt {retry_idx + 1}/3)...")
+            mt5.symbol_select(broker_sym, True)
+            time.sleep(1.2)
+            fresh_tick = mt5.symbol_info_tick(broker_sym)
+            if fresh_tick and float(getattr(fresh_tick, "bid", 0.0) or 0.0) > 0 and float(getattr(fresh_tick, "ask", 0.0) or 0.0) > 0:
+                if not is_limit:
+                    request["price"] = round(float(fresh_tick.ask if is_buy else fresh_tick.bid), digits)
+            result = mt5.order_send(request)
         time.sleep(1.0)
         snap, open_pos, pending_ord, deals = collect_account_telemetry()
 
