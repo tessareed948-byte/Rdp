@@ -21,7 +21,7 @@ jobs:
           CRON_SECRET=$(printf '%s' "${CRON_SECRET:-}" | tr -d '\r\n')
           BRIDGE_CALLBACK_TOKEN=$(printf '%s' "${BRIDGE_CALLBACK_TOKEN:-}" | tr -d '\r\n')
           AUTH_KEY="${CRON_SECRET:-$BRIDGE_CALLBACK_TOKEN}"
-          CODE=$(curl -sS --max-time 55 -o /tmp/manual_scan.txt -w "%{http_code}" -X POST "https://ais-dev-4hkmnvczzmii2aijjkrfo4-139819472671.europe-west1.run.app/api/automation/cycle" \
+          CODE=$(curl -sS --max-time 55 -o /tmp/manual_scan.txt -w "%{http_code}" -X POST "https://trade.eunknowntech.com/api/automation/cycle" \
             -A "AuroraTrade-AutoScanner/1.0" \
             -H "Content-Type: application/json" \
             -H "X-API-Key: $AUTH_KEY" \
