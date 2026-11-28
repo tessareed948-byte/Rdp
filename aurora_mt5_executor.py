@@ -68,34 +68,19 @@ SYMBOL_ALIASES = {
 
 
 def resolve_broker_symbol(requested: str) -> str:
-    """Resolves canonical symbol (e.g. XAUUSD, BTCUSD, ETHUSD, SOLUSD, EURUSD) to a tradable Deriv or Headway MT5 symbol with live quotes."""
+    """Resolves canonical symbol (e.g. XAUUSD, BTCUSD, ETHUSD, SOLUSD, EURUSD) to a tradable Deriv MT5 symbol with live quotes."""
     req_clean = norm_symbol(requested)
     alias_list = SYMBOL_ALIASES.get(req_clean, [])
-    broker_prof = str(os.environ.get("AURORA_BROKER_PROFILE") or "DERIV").upper().strip()
-    if broker_prof == "HEADWAY":
-        base_order = [
-            req_clean,
-            requested,
-            f"{req_clean}m",
-            f"{req_clean}.r",
-            f"{req_clean}.pro",
-            f"{req_clean}.0",
-            f"{req_clean[:3]}/{req_clean[3:]}" if len(req_clean) == 6 else "",
-            *alias_list,
-        ]
-    else:
-        base_order = [
-            requested,
-            f"{requested}.0",
-            f"{req_clean}.0",
-            req_clean,
-            f"{req_clean[:3]}/{req_clean[3:]}" if len(req_clean) == 6 else "",
-            f"{req_clean}m",
-            f"{req_clean}.r",
-            f"{req_clean}.pro",
-            *alias_list,
-        ]
-    candidates = list(dict.fromkeys(base_order))
+    candidates = list(dict.fromkeys([
+        requested,
+        f"{requested}.0",
+        f"{req_clean}.0",
+        req_clean,
+        f"{req_clean[:3]}/{req_clean[3:]}" if len(req_clean) == 6 else "",
+        f"{req_clean}m",
+        f"{req_clean}.pro",
+        *alias_list,
+    ]))
     matched_candidates = []
     for cand in candidates:
         if not cand:
@@ -597,17 +582,6 @@ def auto_protect_open_positions_on_mt5(payload: dict) -> list:
                 desired_sl = entry_p + risk_dist * lock_r if is_buy else entry_p - risk_dist * lock_r
                 stage_lbl = "HIGH_MASS_IMPULSE_SHOCK"
 
-        # 2B. BTC_LEADER_SHOCK_SHIELD (Synchronized BTC 5m Volume/Velocity Surge opposing profitable crypto trade)
-        btc_shock_active = bool(payload.get("btc_shock_active", False))
-        btc_shock_dir = str(payload.get("btc_shock_direction") or "").upper()
-        is_crypto_pos = any(pos_norm_sym.startswith(cp) for cp in ("BTC", "ETH", "SOL", "XRP", "LTC", "BNB", "ADA", "LINK"))
-        if desired_sl is None and is_crypto_pos and btc_shock_active and cur_r >= 0.40:
-            btc_opposes_pos = (is_buy and btc_shock_dir == "DOWN") or ((not is_buy) and btc_shock_dir == "UP")
-            if btc_opposes_pos:
-                lock_r = max(0.35, cur_r * 0.45) if cur_r >= 1.2 else 0.08
-                desired_sl = entry_p + risk_dist * lock_r if is_buy else entry_p - risk_dist * lock_r
-                stage_lbl = "BTC_LEADER_SHOCK_SHIELD"
-
         # 3. ADVERSE_BOS_DIRECTION_CHANGE (Confirmed opposing 5-bar BOS + EMA9/21 directional flip)
         if desired_sl is None and rates is not None and len(rates) >= 10 and cur_r >= 0.50:
             prior5 = rates[-7:-2]
@@ -693,40 +667,19 @@ def main() -> int:
     raw_login_ovr = str(payload.get("mt5_login_override") or "").strip()
     if re.fullmatch(r"\d{4,16}", raw_login_ovr):
         login = int(raw_login_ovr)
-        print(f"[MT5_AUTH] Using configured MT5 login override: {login}")
+        print(f"[MT5_AUTH] Using configured MT5 Demo login override: {login} (same password & server)")
     else:
         login = int(os.environ.get("MT5_LOGIN", "0") or 0)
     password = os.environ.get("MT5_PASSWORD", "")
-    raw_server_ovr = str(payload.get("mt5_server_override") or "").strip()
-    if re.fullmatch(r"[A-Za-z0-9._\-\s]{3,64}", raw_server_ovr):
-        server = raw_server_ovr
-        print(f"[MT5_AUTH] Using configured MT5 server override: {server}")
-    else:
-        server = os.environ.get("MT5_SERVER", "")
-    broker_profile = str(payload.get("broker_profile") or os.environ.get("AURORA_BROKER_PROFILE") or "DERIV").upper().strip()
-    expected_account_mode = str(payload.get("expected_account_mode") or "DEMO").upper().strip()
-    allow_live_account = bool(payload.get("allow_live_account", False)) and expected_account_mode == "LIVE"
-    expected_live_login = str(payload.get("expected_live_login") or "").strip()
-    term_path = os.environ.get("MT5_TERMINAL_PATH", r"C:\MT5_HEADWAY\terminal64.exe" if broker_profile == "HEADWAY" else r"C:\MT5\terminal64.exe")
-
-    server_candidates = [server]
-    if broker_profile == "HEADWAY" or "headway" in server.lower():
-        if "demo" in server.lower() or not allow_live_account:
-            for alt_srv in ("Headway-Demo", "mt5.demo.trade-hw.online"):
-                if alt_srv not in server_candidates:
-                    server_candidates.append(alt_srv)
-        else:
-            for alt_srv in ("Headway-Real", "mt5.real.trade-hw.online", "Headway-Live"):
-                if alt_srv not in server_candidates:
-                    server_candidates.append(alt_srv)
+    server = os.environ.get("MT5_SERVER", "")
+    term_path = os.environ.get("MT5_TERMINAL_PATH", r"C:\MT5\terminal64.exe")
 
     ok = False
     for attempt in range(1, 5):
-        cand_srv = server_candidates[(attempt - 1) % len(server_candidates)]
-        if mt5.initialize(path=term_path, login=login, password=password, server=cand_srv):
+        if mt5.initialize(path=term_path, login=login, password=password, server=server):
             ok = True
             break
-        print(f"MT5 initialize attempt {attempt} ({cand_srv}) failed: {mt5.last_error()}")
+        print(f"MT5 initialize attempt {attempt} failed: {mt5.last_error()}")
         time.sleep(3)
 
     if not ok:
@@ -734,7 +687,7 @@ def main() -> int:
             "idempotency_key": idempotency_key,
             "status": "BROKER_REJECTED",
             "symbol": str(payload.get("symbol") or "ACCOUNT_SYNC"),
-            "broker_message": f"MT5 initialize failed ({broker_profile} @ {server}): {mt5.last_error()}",
+            "broker_message": f"MT5 initialize failed: {mt5.last_error()}",
         })
         return 1
 
@@ -742,16 +695,8 @@ def main() -> int:
         acc = mt5.account_info()
         if not acc:
             raise RuntimeError(f"mt5.account_info() returned None: {mt5.last_error()}")
-        if allow_live_account:
-            if acc.trade_mode != mt5.ACCOUNT_TRADE_MODE_REAL:
-                raise RuntimeError(f"SAFETY BLOCK: Expected LIVE real-money account for {broker_profile}, but terminal connected to non-REAL trade_mode={acc.trade_mode}.")
-            if expected_live_login and str(acc.login) != expected_live_login:
-                raise RuntimeError(f"SAFETY BLOCK: Live login mismatch (connected={acc.login}, expected={expected_live_login}).")
-            active_mode_label = "LIVE"
-        else:
-            if acc.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
-                raise RuntimeError("SAFETY BLOCK: Only DEMO accounts are permitted unless Super Admin explicitly enables HEADWAY_LIVE mode.")
-            active_mode_label = "DEMO"
+        if acc.trade_mode != mt5.ACCOUNT_TRADE_MODE_DEMO:
+            raise RuntimeError("SAFETY BLOCK: Only Deriv DEMO accounts are permitted.")
 
         # Run live MT5 hygiene & profit-protection sweeps on every non-TEST/non-CLOSE_ALL cycle
         cleanup_notes = []
@@ -762,7 +707,7 @@ def main() -> int:
             if cleanup_notes or protect_notes:
                 time.sleep(0.8)
 
-        # 1. ACCOUNT_SYNC or TEST (Read-only telemetry + live stale-order hygiene & reason-driven SL protection on ACCOUNT_SYNC)
+        # 1. ACCOUNT_SYNC or TEST (Read-only telemetry + live stale-order hygiene & BE protection on ACCOUNT_SYNC)
         if action in ("ACCOUNT_SYNC", "TEST") or dry_run:
             snap, open_pos, pending_ord, deals = collect_account_telemetry()
             extra = ""
@@ -775,9 +720,8 @@ def main() -> int:
                 "status": "ACCOUNT_SYNCED" if action == "ACCOUNT_SYNC" else "DRY_RUN_VERIFIED",
                 "dry_run": True if action != "ACCOUNT_SYNC" else False,
                 "symbol": str(payload.get("symbol") or "ACCOUNT_SYNC"),
-                "account_mode": active_mode_label,
-                "broker_profile": broker_profile,
-                "broker_message": f"{broker_profile} MT5 {active_mode_label} synced: balance=${snap['balance']}, equity=${snap['equity']}, open={snap['openPositionsCount']}, pending={snap['pendingOrdersCount']}.{extra}",
+                "account_mode": "DEMO",
+                "broker_message": f"Deriv MT5 Demo synced: balance=${snap['balance']}, equity=${snap['equity']}, open={snap['openPositionsCount']}, pending={snap['pendingOrdersCount']}.{extra}",
                 "account_snapshot": snap,
                 "open_positions": open_pos,
                 "pending_orders": pending_ord,
